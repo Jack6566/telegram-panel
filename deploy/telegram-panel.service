@@ -1,0 +1,18 @@
+[Unit]
+Description=Telegram Userbot Management Panel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Change User to your server user (e.g. ubuntu / root)
+User=root
+# Absolute path to the project folder on the server
+WorkingDirectory=/opt/telegram-panel
+# Use the venv python so dependencies are found
+ExecStart=/opt/telegram-panel/venv/bin/python /opt/telegram-panel/bot.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
