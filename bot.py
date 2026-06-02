@@ -78,6 +78,19 @@ def split_contacts(users):
     return mutual, oneway
 
 
+async def get_groups(client):
+    """Return entities of every group / supergroup the account belongs to."""
+    groups = []
+    async for dialog in client.iter_dialogs():
+        if dialog.is_group:
+            groups.append(dialog.entity)
+    return groups
+
+
+# Decorative separator used in every log card
+LINE = "━━━━━━━━━━━━━━━━━━━━"
+
+
 def main_menu():
     return [
         [Button.inline("➕ افزودن اکانت", b"add_account")],
@@ -305,7 +318,7 @@ async def backup_cb(event):
     if not is_owner(event):
         return
     if os.path.exists(db.DB_PATH):
-        await bot.send_file(config.OWNER_ID, db.DB_PATH, caption=f"💾 بکاپ دیتابیس - {now()}")
+        await bot.send_file(config.OWNER_ID, db.DB_PATH, caption=f"💾 Database backup • {now()}")
         await event.answer("بکاپ ارسال شد.")
     else:
         await event.answer("هنوز دیتابیسی وجود ندارد.", alert=True)
@@ -354,8 +367,7 @@ async def handle_phone(event):
     state[config.OWNER_ID] = {"step": "await_code"}
     await event.respond(
         "📩 کد تأیید برای اکانت ارسال شد.\n"
-        "کد را بفرست. برای جلوگیری از باطل‌شدن کد، آن را به‌صورت `a1 2 3 4 5` (با فاصله) "
-        "یا با کاراکتر دیگری بین ارقام بفرست.",
+        "کد را بفرست (با فاصله یا بدون فاصله، هر دو قبول است). مثلاً `12345` یا `1 2 3 4 5`.",
         buttons=[[Button.inline("🔙 لغو", b"cancel")]],
     )
 
@@ -413,32 +425,51 @@ async def finish_login(event):
         result = await client(GetContactsRequest(hash=0))
         users = result.users
         mutual, oneway = split_contacts(users)
+        groups = await get_groups(client)
 
-        db.add_account(phone, full_name, me.id, session_str)
+        account_id = db.add_account(phone, full_name, me.id, session_str)
 
         # Log 1: account added
-        await log(f"➕ اکانت جدید اضافه شد\n📱 شماره: {phone}\n📅 تاریخ: {now()}")
+        await log(
+            "➕ NEW ACCOUNT ADDED\n"
+            f"{LINE}\n"
+            f"📱 Phone : {phone}\n"
+            f"🕒 Time  : {now()}"
+        )
         # Log 2: login success
-        await log(f"✅ ورود اکانت موفق بود\n📱 شماره: {phone}\n⏰ زمان ورود: {now()}")
+        await log(
+            "✅ LOGIN SUCCESSFUL\n"
+            f"{LINE}\n"
+            f"📱 Phone : {phone}\n"
+            f"🕒 Time  : {now()}"
+        )
         # Log 3: account status (separate message)
         await log(
-            "📇 وضعیت اکانت\n"
-            f"👤 نام: {full_name}\n"
-            f"📱 شماره: {phone}\n"
-            f"🆔 آیدی: {me.id}\n"
-            f"👥 کل مخاطبین: {len(users)}\n"
-            f"↔️ دوطرفه: {len(mutual)}\n"
-            f"➡️ یک‌طرفه: {len(oneway)}"
+            "📇 ACCOUNT STATUS\n"
+            f"{LINE}\n"
+            f"👤 Name     : {full_name}\n"
+            f"📱 Phone    : {phone}\n"
+            f"🆔 ID       : {me.id}\n"
+            f"👥 Contacts : {len(users)}\n"
+            f"↔️ Mutual   : {len(mutual)}\n"
+            f"➡️ One-way  : {len(oneway)}\n"
+            f"💬 Groups   : {len(groups)}"
         )
 
         await event.respond(
             "✅ اکانت با موفقیت اضافه شد!\n"
-            f"👤 {full_name} | 📱 {phone}\n"
-            f"↔️ مخاطب دوطرفه: {len(mutual)} | ➡️ یک‌طرفه: {len(oneway)}",
-            buttons=main_menu(),
+            f"{LINE}\n"
+            f"👤 {full_name}\n"
+            f"📱 {phone}\n"
+            f"↔️ دوطرفه: {len(mutual)}   ➡️ یک‌طرفه: {len(oneway)}   💬 گروه‌ها: {len(groups)}\n\n"
+            "میتوانی همین حالا ارسال را شروع کنی 👇",
+            buttons=[
+                [Button.inline("🚀 شروع ارسال", f"send_{account_id}".encode())],
+                [Button.inline("🏠 منوی اصلی", b"home")],
+            ],
         )
     except Exception as e:  # noqa: BLE001
-        await event.respond(f"❌ خطا بعد از ورود: {e}")
+        await event.respond(f"❌ Error after login: {e}")
     finally:
         try:
             await client.disconnect()
@@ -468,15 +499,33 @@ async def handle_content(event):
 # --------------------------------------------------------------------------- #
 # Sending: sequential worker + per-account send routine
 # --------------------------------------------------------------------------- #
-async def send_one(client, peer, content):
+async def prepare_media(client, content):
+    """Upload the media ONE TIME to Saved Messages and return a reusable media
+    object. After this, the same media is forwarded by reference to every
+    recipient WITHOUT re-uploading the file each time (much faster)."""
+    ct = content["content_type"]
+    if ct == "text":
+        return None
+    caption = content.get("content_text") or ""
+    force_doc = ct == "file"
+    # Send once to "me" (Saved Messages); the returned message carries the
+    # uploaded media which we can then reuse for everyone.
+    sent = await client.send_file(
+        "me", content["media_path"], caption=caption, force_document=force_doc
+    )
+    return sent.media
+
+
+async def send_one(client, peer, content, prepared_media):
+    """Send to a single recipient. For media, reuse the already-uploaded
+    object so nothing is uploaded again."""
     ct = content["content_type"]
     caption = content.get("content_text") or ""
     if ct == "text":
         await client.send_message(peer, content.get("content_text") or "")
-    elif ct == "photo":
-        await client.send_file(peer, content["media_path"], caption=caption)
-    elif ct == "file":
-        await client.send_file(peer, content["media_path"], caption=caption, force_document=True)
+    else:
+        # Reuse the uploaded media (no re-upload, no manual download/forward)
+        await client.send_file(peer, prepared_media, caption=caption)
 
 
 async def do_send(account_id: int):
@@ -485,7 +534,7 @@ async def do_send(account_id: int):
         return
     content = db.get_content()
     if not content.get("content_type"):
-        await log("⚠️ ارسال لغو شد: محتوایی تنظیم نشده.")
+        await log("⚠️ Broadcast cancelled: no content configured.")
         return
 
     client = TelegramClient(StringSession(acc["session"]), config.API_ID, config.API_HASH)
@@ -493,39 +542,59 @@ async def do_send(account_id: int):
         await client.connect()
         if not await client.is_user_authorized():
             db.set_status(account_id, "dead")
-            await log(f"⚠️ اکانت از دسترس خارج شده (لاگ‌اوت/بن)\n📱 شماره: {acc['phone']}")
+            await log(
+                "⚠️ ACCOUNT UNAVAILABLE (logged out / banned)\n"
+                f"{LINE}\n"
+                f"📱 Phone : {acc['phone']}"
+            )
             return
 
+        # Recipients = mutual contacts + all groups
         result = await client(GetContactsRequest(hash=0))
         mutual, _ = split_contacts(result.users)
+        groups = await get_groups(client)
+        recipients = list(mutual) + list(groups)
+        total = len(recipients)
 
-        type_label = {"text": "متن", "photo": "عکس", "file": "فایل"}.get(content["content_type"], "محتوا")
+        type_label = {"text": "Text", "photo": "Photo", "file": "File"}.get(
+            content["content_type"], "Content"
+        )
         caption = content.get("content_text")
-        # Log 4: before sending
+        is_media = content["content_type"] != "text"
+
+        # Upload the media ONCE before the loop
+        prepared_media = await prepare_media(client, content)
+
+        # Log 4: before sending (stylish English card)
         await log(
-            "🚀 شروع ارسال\n"
-            f"👤 یوزر: {acc['name'] or '-'}\n"
-            f"📱 شماره: {acc['phone']}\n"
-            f"📅 تاریخ شروع: {now()}\n"
-            f"📦 نوع محتوا: {type_label}" + (f" + کپشن" if caption and content['content_type'] != 'text' else "") + "\n"
-            + (f"📝 کپشن: {caption}\n" if caption and content['content_type'] != 'text' else "")
-            + f"👥 تعداد گیرنده‌ها (دوطرفه): {len(mutual)}"
+            "🚀 BROADCAST STARTED\n"
+            f"{LINE}\n"
+            f"👤 User      : {acc['name'] or '-'}\n"
+            f"📱 Phone     : {acc['phone']}\n"
+            f"🕒 Started   : {now()}\n"
+            f"📦 Content   : {type_label}"
+            + (" + caption" if caption and is_media else "")
+            + "\n"
+            + (f"📝 Caption   : {caption}\n" if caption and is_media else "")
+            + f"↔️ Contacts : {len(mutual)}\n"
+            + f"💬 Groups   : {len(groups)}\n"
+            + f"🎯 Targets   : {total}"
         )
 
         success = 0
         fail = 0
         started = datetime.now()
-        for user in mutual:
+        for peer in recipients:
             if stop_flags.get(account_id):
                 break
             try:
-                await send_one(client, user, content)
+                await send_one(client, peer, content, prepared_media)
                 success += 1
             except FloodWaitError as fw:
                 # Silent safety net: wait, then retry once
                 await asyncio.sleep(fw.seconds + 1)
                 try:
-                    await send_one(client, user, content)
+                    await send_one(client, peer, content, prepared_media)
                     success += 1
                 except Exception:  # noqa: BLE001
                     fail += 1
@@ -534,19 +603,28 @@ async def do_send(account_id: int):
             await asyncio.sleep(config.SEND_DELAY)
 
         duration = int((datetime.now() - started).total_seconds())
-        stopped = " (به‌صورت دستی متوقف شد)" if stop_flags.get(account_id) else ""
-        # Log 5: after sending (stats)
+        stopped = " (manually stopped)" if stop_flags.get(account_id) else ""
+        rate = f"{(success / total * 100):.0f}%" if total else "0%"
+        # Log 5: after sending (stylish English stats card)
         await log(
-            f"🏁 پایان ارسال{stopped}\n"
-            f"👤 یوزر: {acc['name'] or '-'}\n"
-            f"📱 شماره: {acc['phone']}\n"
-            f"✅ ارسال موفق: {success}\n"
-            f"❌ ارسال ناموفق: {fail}\n"
-            f"👥 تعداد کل گیرنده‌ها: {len(mutual)}\n"
-            f"⏱ مدت زمان: {duration} ثانیه"
+            f"🏁 BROADCAST FINISHED{stopped}\n"
+            f"{LINE}\n"
+            f"👤 User      : {acc['name'] or '-'}\n"
+            f"📱 Phone     : {acc['phone']}\n"
+            f"✅ Sent      : {success}\n"
+            f"❌ Failed    : {fail}\n"
+            f"🎯 Targets   : {total}\n"
+            f"📊 Success   : {rate}\n"
+            f"⏱ Duration  : {duration}s\n"
+            f"🕒 Finished  : {now()}"
         )
     except Exception as e:  # noqa: BLE001
-        await log(f"❌ خطا در ارسال با اکانت {acc['phone']}: {e}")
+        await log(
+            "❌ BROADCAST ERROR\n"
+            f"{LINE}\n"
+            f"📱 Phone : {acc['phone']}\n"
+            f"💥 Error : {e}"
+        )
     finally:
         stop_flags.pop(account_id, None)
         try:
@@ -588,7 +666,11 @@ async def main():
     me = await bot.get_me()
     print(f"Panel bot is running as @{me.username}. Press Ctrl+C to stop.")
     try:
-        await log(f"🤖 پنل روشن شد - {now()}")
+        await log(
+            "🤖 PANEL ONLINE\n"
+            f"{LINE}\n"
+            f"🕒 {now()}"
+        )
     except Exception:  # noqa: BLE001
         pass
 
