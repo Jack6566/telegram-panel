@@ -56,7 +56,7 @@ stop_flags: dict = {}
 # Helpers
 # --------------------------------------------------------------------------- #
 def is_owner(event) -> bool:
-    return event.sender_id == config.OWNER_ID
+    return event.sender_id in config.ALLOWED_IDS
 
 
 async def log(text: str):
@@ -119,7 +119,7 @@ async def start_handler(event):
     if not is_owner(event):
         await event.respond("⛔ شما به این ربات دسترسی ندارید.")
         return
-    state.pop(config.OWNER_ID, None)
+    state.pop(event.sender_id, None)
     await event.respond(
         "👋 خوش آمدی به پنل مدیریت اکانت‌ها.\nیکی از گزینه‌ها را انتخاب کن:",
         buttons=main_menu(),
@@ -130,7 +130,7 @@ async def start_handler(event):
 async def home_cb(event):
     if not is_owner(event):
         return
-    state.pop(config.OWNER_ID, None)
+    state.pop(event.sender_id, None)
     await event.edit("👋 منوی اصلی:", buttons=main_menu())
 
 
@@ -139,13 +139,13 @@ async def cancel_cb(event):
     if not is_owner(event):
         return
     # Clean up any half-finished login client
-    p = pending.pop(config.OWNER_ID, None)
+    p = pending.pop(event.sender_id, None)
     if p:
         try:
             await p["client"].disconnect()
         except Exception:  # noqa: BLE001
             pass
-    state.pop(config.OWNER_ID, None)
+    state.pop(event.sender_id, None)
     await event.edit("لغو شد. منوی اصلی:", buttons=main_menu())
 
 
@@ -156,7 +156,7 @@ async def cancel_cb(event):
 async def add_account_cb(event):
     if not is_owner(event):
         return
-    state[config.OWNER_ID] = {"step": "await_phone"}
+    state[event.sender_id] = {"step": "await_phone"}
     await event.edit(
         "📱 شماره اکانت را همراه کد کشور بفرست.\nمثال: `+989121234567`",
         buttons=[[Button.inline("🔙 لغو", b"cancel")]],
@@ -248,7 +248,7 @@ async def set_content_cb(event):
     if not is_owner(event):
         return
     current = content_summary(db.get_content())
-    state[config.OWNER_ID] = {"step": "await_content"}
+    state[event.sender_id] = {"step": "await_content"}
     await event.edit(
         "⚙️ محتوای فعلی:\n\n"
         f"{current}\n\n"
@@ -318,7 +318,7 @@ async def backup_cb(event):
     if not is_owner(event):
         return
     if os.path.exists(db.DB_PATH):
-        await bot.send_file(config.OWNER_ID, db.DB_PATH, caption=f"💾 Database backup • {now()}")
+        await bot.send_file(event.sender_id, db.DB_PATH, caption=f"💾 Database backup • {now()}")
         await event.answer("بکاپ ارسال شد.")
     else:
         await event.answer("هنوز دیتابیسی وجود ندارد.", alert=True)
@@ -334,7 +334,7 @@ async def message_router(event):
     if event.raw_text.startswith("/start"):
         return  # handled elsewhere
 
-    st = state.get(config.OWNER_ID)
+    st = state.get(event.sender_id)
     if not st:
         return
     step = st.get("step")
@@ -363,8 +363,8 @@ async def handle_phone(event):
         await event.respond(f"❌ خطا در ارسال کد: {e}")
         await client.disconnect()
         return
-    pending[config.OWNER_ID] = {"client": client, "phone": phone, "hash": sent.phone_code_hash}
-    state[config.OWNER_ID] = {"step": "await_code"}
+    pending[event.sender_id] = {"client": client, "phone": phone, "hash": sent.phone_code_hash}
+    state[event.sender_id] = {"step": "await_code"}
     await event.respond(
         "📩 کد تأیید برای اکانت ارسال شد.\n"
         "کد را بفرست (با فاصله یا بدون فاصله، هر دو قبول است). مثلاً `12345` یا `1 2 3 4 5`.",
@@ -373,15 +373,15 @@ async def handle_phone(event):
 
 
 async def handle_code(event):
-    p = pending.get(config.OWNER_ID)
+    p = pending.get(event.sender_id)
     if not p:
-        state.pop(config.OWNER_ID, None)
+        state.pop(event.sender_id, None)
         return
     code = "".join(ch for ch in event.raw_text if ch.isdigit())
     try:
         await p["client"].sign_in(phone=p["phone"], code=code, phone_code_hash=p["hash"])
     except SessionPasswordNeededError:
-        state[config.OWNER_ID] = {"step": "await_password"}
+        state[event.sender_id] = {"step": "await_password"}
         await event.respond(
             "🔐 این اکانت رمز دومرحله‌ای دارد. رمز را بفرست.",
             buttons=[[Button.inline("🔙 لغو", b"cancel")]],
@@ -397,9 +397,9 @@ async def handle_code(event):
 
 
 async def handle_password(event):
-    p = pending.get(config.OWNER_ID)
+    p = pending.get(event.sender_id)
     if not p:
-        state.pop(config.OWNER_ID, None)
+        state.pop(event.sender_id, None)
         return
     try:
         await p["client"].sign_in(password=event.raw_text.strip())
@@ -410,8 +410,8 @@ async def handle_password(event):
 
 
 async def finish_login(event):
-    p = pending.pop(config.OWNER_ID, None)
-    state.pop(config.OWNER_ID, None)
+    p = pending.pop(event.sender_id, None)
+    state.pop(event.sender_id, None)
     if not p:
         return
     client = p["client"]
@@ -493,7 +493,7 @@ async def handle_content(event):
     else:
         await event.respond("❌ این نوع محتوا پشتیبانی نمی‌شود. متن، عکس یا فایل بفرست.")
         return
-    state.pop(config.OWNER_ID, None)
+    state.pop(event.sender_id, None)
 
 
 # --------------------------------------------------------------------------- #
